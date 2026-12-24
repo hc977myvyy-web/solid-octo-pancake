@@ -207,7 +207,7 @@ def fetch_jquants_panel(from_date_str, to_date_str, api_key, _progress=None):
     """
     期間内の全上場銘柄の日足を日付ごとに一括取得する。
     date 指定なら1リクエストで全銘柄が取れるため、銘柄ループ（約4000req）を避けられる。
-    戻り値: ({4桁コード: DataFrame(High/Low/Close/Volume/MktCap)}, errors)
+    戻り値: ({4桁コード: DataFrame(Open/High/Low/Close/Volume/MktCap)}, errors)
     """
     if not api_key:
         return {}, ["APIキーが設定されていません。"]
@@ -223,13 +223,7 @@ def fetch_jquants_panel(from_date_str, to_date_str, api_key, _progress=None):
     def _to_frame(records):
         """
         1営業日分のレコードを、必要列だけの小さなDataFrameに変換する。
-
-        約68万件の辞書をリストに溜めてから pd.DataFrame() に渡すとメモリのピークが
-        跳ね上がり、Streamlit Community Cloudのメモリ枠で落ちる。日次で刈り込み、
-        float32に落としてから連結することでピークを抑える。
-
         調整済み（分割・併合・ライツイシュー）を優先し、欠損時は無調整値で埋める。
-        AdjLがNaNのまま残ると安値比較が常にFalseになり、静かに全銘柄が落ちるため。
         """
         if not records:
             return None
@@ -278,19 +272,19 @@ def fetch_jquants_panel(from_date_str, to_date_str, api_key, _progress=None):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def fetch_jquants_snapshot(api_key, asof_str):
+def fetch_jquants_valuation_map(api_key, asof_str):
     """
-    直近営業日の全銘柄スナップショット（時価総額・終値）。
-    全銘柄一覧タブ用。date指定なので1〜数リクエストで済む。
+    /equities/valuation から全銘柄の日次バリュエーション指標を一括取得（date指定）。
+    Lightプラン以上で利用可。MktCapは百万円単位なので円に変換する。
     """
     if not api_key:
-        return {}
+        return {}, ["APIキーが設定されていません。"]
     errors = []
     d = pd.Timestamp(asof_str)
     for _ in range(8):
         while d.weekday() >= 5:
             d -= pd.Timedelta(days=1)
-        recs = jq_request("/equities/bars/daily", {"date": d.strftime("%Y-%m-%d")}, api_key, errors)
+        recs = jq_request("/equities/valuation", {"date": d.strftime("%Y-%m-%d")}, api_key, errors)
         if recs:
             out = {}
             for r in recs:
@@ -299,13 +293,26 @@ def fetch_jquants_snapshot(api_key, asof_str):
                     continue
                 mc = _num(r.get("MktCap"))
                 out[c4] = {
-                    # MktCapは百万円単位なので円に直す
+                    "date": r.get("Date"),
                     "mktcap": mc * 1e6 if mc is not None else None,
-                    "close": _num(r.get("AdjC")) if _num(r.get("AdjC")) is not None else _num(r.get("C")),
+                    "eps": _num(r.get("EPS")),
+                    "fwd_eps": _num(r.get("FwdEPS")),
+                    "bps": _num(r.get("BPS")),
+                    "roe": _num(r.get("ROE")),          # 小数表記（例: 0.12 = 12%）
+                    "fwd_roe": _num(r.get("FwdROE")),
+                    "per": _num(r.get("PER")),
+                    "fwd_per": _num(r.get("FwdPER")),
+                    "pbr": _num(r.get("PBR")),
                 }
-            return out
+            return out, errors
         d -= pd.Timedelta(days=1)
-    return {}
+    return {}, errors
+
+
+def fetch_jquants_snapshot(api_key, asof_str):
+    """互換用ラッパー：/equities/valuation から全銘柄スナップショットを返す。"""
+    val_map, _ = fetch_jquants_valuation_map(api_key, asof_str)
+    return val_map
 
 
 # ============================================================
@@ -347,6 +354,10 @@ def heikin_ashi(df):
         prev = (prev + c) / 2.0
     return pd.Series(opens, index=df.index), ha_close
 
+
+# ============================================================
+# 財務サマリー（/fins/summary）
+# ============================================================
 
 def pick_fundamentals(recs):
     """
@@ -414,13 +425,19 @@ def pick_fundamentals(recs):
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def fetch_jquants_fins(code, api_key):
-    """/fins/summary から最新の決算サマリーを取得（Lightプランでも利用可）。"""
+def fetch_jquants_fins_with_err(code, api_key):
+    """/fins/summary から最新の決算サマリーを取得（エラーも返す）。"""
     if not api_key:
-        return {}
+        return {}, ["APIキーが未設定です。"]
     errors = []
     recs = jq_request("/fins/summary", {"code": code}, api_key, errors)
-    return pick_fundamentals(recs)
+    return pick_fundamentals(recs), errors
+
+
+def fetch_jquants_fins(code, api_key):
+    """互換用ラッパー：エラー不要の呼び出し向け。"""
+    data, _ = fetch_jquants_fins_with_err(code, api_key)
+    return data
 
 
 def fetch_jquants_single(code, from_date_str, to_date_str, api_key):
@@ -475,33 +492,42 @@ def fetch_yf_info(code):
 
 
 # ============================================================
-# バリュエーション（J-Quants優先、足りない部分をyfinanceで補完）
+# バリュエーション（/equities/valuation → /fins/summary → yfinance）
 # ============================================================
 
-def get_valuation(code, source, api_key, mktcap_yen=None, close=None, allow_yf=True):
+def get_valuation(code, source, api_key, mktcap_yen=None, close=None, allow_yf=True, val_snap=None):
     """
-    時価総額 / PER / PBR / PSR を返す。
-      - J-Quants: 時価総額は日足の MktCap、PBRはBPS、PSRは年間売上高、PERは会社予想EPS
-      - 不足分のみ yfinance の info で補完する
+    時価総額 / PER / PBR / PSR / ROE を返す。
+    優先順: /equities/valuation → /fins/summary → yfinance
     """
     v = {"mktcap": mktcap_yen, "per": None, "pbr": None, "psr": None,
          "src": [], "sales_src": None, "disc_date": None, "roe": None}
 
+    if source == "J-Quants" and val_snap:
+        if v["mktcap"] is None and val_snap.get("mktcap") is not None:
+            v["mktcap"] = val_snap["mktcap"]
+        v["per"] = val_snap.get("fwd_per") or val_snap.get("per")
+        v["pbr"] = val_snap.get("pbr")
+        v["roe"] = val_snap.get("roe")
+        if any(v[k] is not None for k in ("mktcap", "per", "pbr", "roe")):
+            v["src"].append("J-Quants(valuation)")
+
     if source == "J-Quants" and api_key:
         f = fetch_jquants_fins(code, api_key)
         if f:
-            v["disc_date"], v["roe"], v["sales_src"] = f.get("disc_date"), f.get("roe"), f.get("sales_src")
-            eps = f.get("eps_forecast") or f.get("eps_actual")
-            if close and eps and eps > 0:
-                v["per"] = close / eps
-            if close and f.get("bps") and f["bps"] > 0:
-                v["pbr"] = close / f["bps"]
-            elif v["mktcap"] and f.get("equity") and f["equity"] > 0:
-                v["pbr"] = v["mktcap"] / f["equity"]
-            if v["mktcap"] and f.get("annual_sales") and f["annual_sales"] > 0:
+            v["disc_date"] = f.get("disc_date")
+            v["sales_src"] = f.get("sales_src")
+            if v["per"] is None and close and f.get("eps_forecast") and f["eps_forecast"] > 0:
+                v["per"] = close / f["eps_forecast"]
+            if v["pbr"] is None:
+                if close and f.get("bps") and f["bps"] > 0:
+                    v["pbr"] = close / f["bps"]
+                elif v["mktcap"] and f.get("equity") and f["equity"] > 0:
+                    v["pbr"] = v["mktcap"] / f["equity"]
+            if v["psr"] is None and v["mktcap"] and f.get("annual_sales") and f["annual_sales"] > 0:
                 v["psr"] = v["mktcap"] / f["annual_sales"]
-            if any(v[k] is not None for k in ("per", "pbr", "psr")):
-                v["src"].append("J-Quants")
+            if "J-Quants(summary)" not in v["src"]:
+                v["src"].append("J-Quants(summary)")
 
     if allow_yf and any(v[k] is None for k in ("mktcap", "per", "pbr", "psr")):
         info = fetch_yf_info(code)
@@ -580,7 +606,6 @@ def analyze_with_claude(company_name, code, facts, api_key, use_web_search=True)
         return None, f"HTTP {res.status_code}: {res.text[:300]}"
 
     data = res.json()
-    # web_searchを使うと content に検索ブロックが混ざるので、type=="text" だけ拾う
     texts = [b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"]
     text = "\n\n".join(t for t in texts if t.strip())
     return (text or None), (None if text else "空のレスポンスが返りました。")
@@ -605,16 +630,17 @@ def compute_from_date(lookback_days, decline_lookback_days, use_ytd_low, need_de
     if need_decline_data:
         cands.append(today - timedelta(days=decline_lookback_days))
     if need_macd:
-        # MACD(12,26,9)の収束と谷判定に最低でも60営業日ぶん欲しいので余裕をみる
         cands.append(today - timedelta(days=260))
     return min(cands)
 
 
 def screen_fundamental(f, close, mktcap, need_div, div_min_pct, need_pbr, pbr_max,
-                       need_psr, psr_max, need_op_growth, need_op_margin, op_margin_min):
+                       need_psr, psr_max, need_op_growth, need_op_margin, op_margin_min,
+                       val_snap=None):
     """
     第2段階：財務条件の判定。
     f は fetch_jquants_fins の戻り値、close は最新終値、mktcap は円建て時価総額。
+    val_snap があれば /equities/valuation の PBR を優先使用する。
     戻り値: (判定リスト, 表示用の実測値dict)
     """
     m = {"div_yield": None, "div_annual": f.get("div_annual"), "div_src": f.get("div_src"),
@@ -625,7 +651,9 @@ def screen_fundamental(f, close, mktcap, need_div, div_min_pct, need_pbr, pbr_ma
 
     if close and f.get("div_annual"):
         m["div_yield"] = f["div_annual"] / close * 100.0
-    if close and f.get("bps") and f["bps"] > 0:
+    if val_snap and val_snap.get("pbr") is not None:
+        m["pbr"] = val_snap["pbr"]
+    elif close and f.get("bps") and f["bps"] > 0:
         m["pbr"] = close / f["bps"]
     elif mktcap and f.get("equity") and f["equity"] > 0:
         m["pbr"] = mktcap / f["equity"]
@@ -770,15 +798,12 @@ def send_discord_notify(msg):
 
 
 def tradingview_symbol_url(code):
-    return f"https://jp.tradingview.com/symbols/TSE-{code}/"
-
-
-# ============================================================
+    return f"https://jp.tradingview.com/symbols/TSE-{code}/"# ============================================================
 # 表示コンポーネント
 # ============================================================
 
 def render_valuation_row(val):
-    """PER / PBR / PSR / 時価総額 を横並びで見やすく表示する。"""
+    """PER / PBR / PSR を横並びで見やすく表示する。"""
     if not val:
         return
     c1, c2, c3 = st.columns(3)
@@ -799,11 +824,7 @@ def render_valuation_row(val):
 
 
 def render_claude_free(company_name, code, facts, key_prefix):
-    """
-    API料金のかからないルート。
-    claude.ai をプロンプト付きで開く（契約プラン内で使えるので従量課金なし）。
-    URLが長くなりすぎて切れる環境向けに、コピー用のプロンプトも併記する。
-    """
+    """API料金のかからないルート（claude.aiをプロンプト付きで開く）。"""
     prompt = build_claude_prompt(company_name, code, facts)
     st.link_button(
         "🧠 Claudeで分析（claude.aiを開く・追加料金なし）",
@@ -816,7 +837,7 @@ def render_claude_free(company_name, code, facts, key_prefix):
 
 
 def render_claude_panel(company_name, code, facts, key_prefix):
-    """Geminiボタンの置き換え。無料ルートとAPIルートを切り替える。"""
+    """無料ルートとAPIルートを切り替える。"""
     if not ANTHROPIC_API_KEY or st.session_state.get("free_mode", True):
         render_claude_free(company_name, code, facts, key_prefix)
         if ANTHROPIC_API_KEY:
@@ -897,7 +918,7 @@ st.session_state.yf_fallback = st.sidebar.checkbox(
 
 st.sidebar.divider()
 st.sidebar.caption(
-    f"J-Quantsは日付指定で全銘柄をまとめて取得（{JQ_RATE_LIMIT_PER_MIN}req/分で平準化）。"
+    f"Lightプラン設定: {JQ_RATE_LIMIT_PER_MIN}req/分で平準化。"
     "プランを上げたら JQ_RATE_LIMIT_PER_MIN も上げてください。"
 )
 if ANTHROPIC_API_KEY:
@@ -1000,8 +1021,9 @@ with tab_screen:
         if st.session_state.data_source == "J-Quants" and not jquants_api_key:
             st.error("J-Quantsを選択している場合はAPIキーが必要です。")
         elif not any([st.session_state.use_ytd_low, st.session_state.use_decline,
-                      st.session_state.use_ore_teki]):
-            st.warning("⚠️ いずれか1つ以上の条件にチェックを入れてください。")
+                      st.session_state.use_ore_teki, st.session_state.use_macd,
+                      st.session_state.use_heikin]):
+            st.warning("⚠️ 第1段階の条件を1つ以上チェックしてください。")
         else:
             target_df = df_jpx.copy()
             if st.session_state.market_filter != "すべて":
@@ -1019,6 +1041,7 @@ with tab_screen:
                                             need_macd=st.session_state.use_macd)
                 from_str = from_dt.strftime("%Y-%m-%d")
                 to_str = date.today().strftime("%Y-%m-%d")
+                asof_val = (date.today() - timedelta(days=1)) if st.session_state.exclude_today else date.today()
 
                 kw = dict(min_avg_volume=MIN_AVG_VOLUME, lookback_days=LOOKBACK_DAYS,
                           decline_threshold_pct=decline_thr,
@@ -1036,6 +1059,7 @@ with tab_screen:
                 st.session_state.last_screen_kw = kw
 
                 screen_results = []
+                val_snap_map = {}
 
                 if st.session_state.data_source == "J-Quants":
                     ptext = "J-Quantsから全銘柄の日足を取得中..."
@@ -1046,19 +1070,30 @@ with tab_screen:
                     bar.empty()
 
                     if ferrs:
-                        st.error(f"⚠️ J-Quantsの取得で{len(ferrs)}件のエラーが発生しました。")
-                        with st.expander("エラー詳細"):
+                        st.error(f"⚠️ J-Quantsの日足取得で{len(ferrs)}件のエラーが発生しました。")
+                        with st.expander("日足エラー詳細"):
                             for e in ferrs[:30]:
+                                st.text(e)
+
+                    with st.spinner("J-Quantsから全銘柄のバリュエーション（時価総額/PER/PBR/ROE）を取得中..."):
+                        val_snap_map, val_errs = fetch_jquants_valuation_map(
+                            jquants_api_key, asof_val.strftime("%Y-%m-%d"))
+                    if val_errs:
+                        with st.expander(f"バリュエーション取得エラー（{len(val_errs)}件）"):
+                            for e in val_errs[:30]:
                                 st.text(e)
 
                     if not panel:
                         st.error("J-Quantsからデータを取得できませんでした。APIキー・プラン・レートリミットを確認してください。")
                     else:
-                        st.caption(f"取得できた銘柄数: {len(panel)}件")
+                        st.caption(f"取得できた銘柄数: {len(panel)}件（バリュエーション: {len(val_snap_map)}件）")
                         for code in codes:
                             hist = trim_today(panel.get(code), st.session_state.exclude_today)
                             r = screen_hist(code, hist, **kw)
                             if r:
+                                # /equities/bars/daily から MktCap が削除されても補完できるようにする
+                                if r.get("mktcap") is None and code in val_snap_map:
+                                    r["mktcap"] = val_snap_map[code].get("mktcap")
                                 screen_results.append(r)
                 else:
                     ptext = "銘柄データを解析中（yfinance）..."
@@ -1099,17 +1134,26 @@ with tab_screen:
                         screen_results = []
                     else:
                         kept = []
+                        fins_errors = []
                         bar2 = st.progress(0, text=f"財務データを取得中（{len(screen_results)}銘柄）...")
                         for i, res in enumerate(screen_results):
-                            f = fetch_jquants_fins(res["code"], jquants_api_key)
+                            f, ferrs = fetch_jquants_fins_with_err(res["code"], jquants_api_key)
+                            if ferrs:
+                                fins_errors.extend(ferrs)
                             checks, metrics = screen_fundamental(
-                                f, res.get("latest_close"), res.get("mktcap"), **fund_flags)
+                                f, res.get("latest_close"), res.get("mktcap"),
+                                val_snap=val_snap_map.get(res["code"]), **fund_flags)
                             res["_fund"] = metrics
                             if f and all(checks):
                                 kept.append(res)
                             bar2.progress((i + 1) / len(screen_results),
                                           text=f"財務データを取得中... ({i+1}/{len(screen_results)})")
                         bar2.empty()
+                        if fins_errors:
+                            st.warning(f"⚠️ 財務データの取得で{len(fins_errors)}件のエラーが発生しました。")
+                            with st.expander("財務データ取得エラー詳細"):
+                                for e in fins_errors[:30]:
+                                    st.text(e)
                         st.metric("③ 財務条件クリア", f"{len(kept)} 件")
                         screen_results = kept
 
@@ -1136,14 +1180,15 @@ with tab_screen:
                         "_fund": res.get("_fund"),
                     })
 
-                # バリュエーション（時価総額・PER・PBR・PSR）をまとめて取得
+                # バリュエーション（時価総額・PER・PBR・PSR・ROE）をまとめて整理
                 if final_results:
                     with st.spinner(f"バリュエーション指標を取得中（{len(final_results)}銘柄）..."):
                         for r in final_results:
                             r["_val"] = get_valuation(
                                 r["コード"], st.session_state.data_source, jquants_api_key,
                                 mktcap_yen=r["_mktcap"], close=r["_close"],
-                                allow_yf=st.session_state.yf_fallback)
+                                allow_yf=st.session_state.yf_fallback,
+                                val_snap=val_snap_map.get(r["コード"]))
                             if r["_mktcap"] is None:
                                 r["_mktcap"] = r["_val"].get("mktcap")
 
@@ -1226,7 +1271,7 @@ with tab_screen:
                 v = dict(res.get("_val") or {})
                 fdm = res.get("_fund") or {}
                 for k in ("pbr", "psr"):
-                    if fdm.get(k) is not None:
+                    if v.get(k) is None and fdm.get(k) is not None:
                         v[k] = fdm[k]
                 if fdm.get("disc_date"):
                     v["disc_date"] = fdm["disc_date"]
@@ -1264,6 +1309,7 @@ with tab_screen:
                     "時価総額": format_mktcap(res.get("_mktcap")),
                     "PER": format_ratio(v.get("per")), "PBR": format_ratio(v.get("pbr")),
                     "PSR": format_ratio(v.get("psr")),
+                    "ROE": f"{v['roe'] * 100:,.1f}%" if v.get("roe") is not None else None,
                     "直近3ヶ月高値からの下落率": f"{res['下落率 (%)']}%" if res['下落率 (%)'] != "-" else None,
                     "年初来安値更新": "該当" if used_ytd else None,
                     "直近20日平均出来高": f"{res['平均出来高 (株)']:,}株",
@@ -1303,8 +1349,13 @@ with tab_list:
         asof = (date.today() - timedelta(days=1)) if st.session_state.exclude_today else date.today()
         snapshot = {}
         if st.session_state.data_source == "J-Quants" and jquants_api_key:
-            with st.spinner("全銘柄の時価総額を取得中（1リクエスト）..."):
-                snapshot = fetch_jquants_snapshot(jquants_api_key, asof.strftime("%Y-%m-%d"))
+            with st.spinner("全銘柄の時価総額・バリュエーションを取得中（1リクエスト）..."):
+                snapshot, snap_errs = fetch_jquants_valuation_map(
+                    jquants_api_key, asof.strftime("%Y-%m-%d"))
+            if snap_errs:
+                with st.expander(f"バリュエーション取得エラー（{len(snap_errs)}件）"):
+                    for e in snap_errs[:20]:
+                        st.text(e)
 
         st.markdown("全銘柄の一覧です。銘柄コードを入力して検索するか、下のリストから確認してください。")
         st.markdown("---")
@@ -1344,7 +1395,8 @@ with tab_list:
 
                     val = get_valuation(code, st.session_state.data_source, jquants_api_key,
                                         mktcap_yen=mktcap, close=close,
-                                        allow_yf=st.session_state.yf_fallback)
+                                        allow_yf=st.session_state.yf_fallback,
+                                        val_snap=snapshot.get(code))
                     if mktcap is None:
                         mktcap = val.get("mktcap")
 
@@ -1361,6 +1413,7 @@ with tab_list:
                     "時価総額": format_mktcap(mktcap),
                     "PER": format_ratio(val.get("per")), "PBR": format_ratio(val.get("pbr")),
                     "PSR": format_ratio(val.get("psr")),
+                    "ROE": f"{val['roe'] * 100:,.1f}%" if val.get("roe") is not None else None,
                     "年初来安値": f"{ytd_low:,.1f}円" if ytd_low else None,
                     "年初来安値更新": "該当" if is_ytd_low else "非該当",
                     "最新決算開示日": val.get("disc_date"),
@@ -1368,7 +1421,6 @@ with tab_list:
                 render_company_card(r0['銘柄名'], code, key_prefix="search",
                                     caption_parts=caps, mktcap=mktcap, val=val, facts=facts)
 
-                # --- 判定デバッグ：なぜこの銘柄が引っかからないのかを表示する ---
                 with st.expander("🔬 スクリーニング判定の内訳を見る"):
                     kw_dbg = st.session_state.get("last_screen_kw")
                     if not kw_dbg:
@@ -1425,7 +1477,7 @@ with tab_list:
                 st.caption("※ 先頭50件を表示しています。")
 
             show_val = st.checkbox(
-                "💰 PER / PBR / PSR も表示する（銘柄ごとにAPIを叩くため時間がかかります）",
+                "💰 PER / PBR / PSR も表示する（PSR算出のため銘柄ごとにAPIを叩きます）",
                 value=False, key=f"sizelist_show_val_{smap[sopt]}")
 
             val_map = {}
@@ -1437,7 +1489,8 @@ with tab_list:
                         val_map[c] = get_valuation(
                             c, st.session_state.data_source, jquants_api_key,
                             mktcap_yen=snap.get("mktcap"), close=snap.get("close"),
-                            allow_yf=st.session_state.yf_fallback)
+                            allow_yf=st.session_state.yf_fallback,
+                            val_snap=snap)
 
             for _, row in display_df.iterrows():
                 cs = row['コード_str']
@@ -1451,6 +1504,7 @@ with tab_list:
                     "PER": format_ratio(v.get("per")) if v else None,
                     "PBR": format_ratio(v.get("pbr")) if v else None,
                     "PSR": format_ratio(v.get("psr")) if v else None,
+                    "ROE": f"{v['roe'] * 100:,.1f}%" if (v and v.get("roe") is not None) else None,
                 }
                 render_company_card(row['銘柄名'], cs, key_prefix=f"sizelist_{smap[sopt]}",
                                     caption_parts=caps, mktcap=mc, val=v, facts=facts)
