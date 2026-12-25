@@ -9,13 +9,11 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-import yfinance as yf
 
 # --- セッションステートの初期化 ---
 _defaults = {
     "market_filter": "すべて",
     "sector_filter": "すべて",
-    "data_source": "J-Quants",
     "use_ytd_low": True,
     "use_decline": True,
     "use_ore_teki": False,
@@ -36,6 +34,7 @@ ORE_TEKI_PRICE_MAX = 2000.0    # 「俺的株」の株価上限（円）
 JQUANTS_BASE_URL = "https://api.jquants.com/v2"
 JQUANTS_MIN_INTERVAL = 1.1     # Lightプラン(60req/分)を踏まえた最小リクエスト間隔（秒）
 JQUANTS_WORKERS = 3
+EARNINGS_LOOKUP_MAX = 50       # 直近決算日を取得する最大件数（レート制限対策）
 CACHE_DIR = Path(".jq_cache")
 
 # --- ページ設定 ---
@@ -328,56 +327,20 @@ def fetch_valuation_map(api_key, ref_date_str):
     return {"date": None, "map": {}}
 
 
-# ============================================================
-# yfinance（従来方式・予備）
-# ============================================================
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_yfinance_history(code, from_date_str, to_date_str):
-    try:
-        ticker = yf.Ticker(f"{code}.T")
-        hist = ticker.history(start=from_date_str, end=to_date_str)
-        if hist.empty:
-            return pd.DataFrame()
-        return hist[["High", "Low", "Close", "Volume"]]
-    except Exception:
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def fetch_per_yfinance(code):
-    try:
-        info = yf.Ticker(f"{code}.T").info
-        per = info.get('trailingPE') or info.get('forwardPE')
-        if not per:
-            price = info.get('currentPrice') or info.get('regularMarketPrice') or info.get('previousClose')
-            eps = info.get('trailingEps') or info.get('forwardEps')
-            if price and eps and eps > 0:
-                per = price / eps
-        return per
-    except Exception:
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_latest_earnings(code, api_key):
+    """財務情報(/fins/summary)から、直近の決算短信の発表日と四半期区分を返す（業績修正のみの開示は除く）"""
+    rows = jq_fetch_all("/fins/summary", {"code": code + "0"}, api_key)
+    best = None
+    for r in rows:
+        if "FinancialStatements" not in str(r.get("DocType", "")):
+            continue
+        key = (str(r.get("DiscDate", "")), str(r.get("DiscTime", "")))
+        if best is None or key > best[0]:
+            best = (key, r)
+    if best is None:
         return None
-
-
-def build_history_yfinance(codes, start, today, progress_cb=None):
-    from_str = start.strftime("%Y-%m-%d")
-    to_str = (today + timedelta(days=1)).strftime("%Y-%m-%d")  # endは含まれないので翌日を指定
-    parts = []
-    done = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {ex.submit(fetch_yfinance_history, c, from_str, to_str): c for c in codes}
-        for f in concurrent.futures.as_completed(futs):
-            h = f.result()
-            if h is not None and not h.empty:
-                h = h.copy()
-                h["Date"] = pd.to_datetime(h.index).tz_localize(None).normalize()
-                h["Code"] = futs[f]
-                parts.append(h.reset_index(drop=True))
-            done += 1
-            if progress_cb:
-                progress_cb(done, len(codes))
-    if not parts:
-        return pd.DataFrame(columns=["Date", "Code", "High", "Low", "Close", "Volume"])
-    return pd.concat(parts, ignore_index=True)
+    return {"date": best[1].get("DiscDate"), "period": best[1].get("CurPerType")}
 
 
 # ============================================================
@@ -447,18 +410,6 @@ def tradingview_symbol_url(code):
     return f"https://jp.tradingview.com/symbols/TSE-{code}/"
 
 
-GEMINI_URL = "https://gemini.google.com/app"
-
-
-def build_fundamental_prompt(company_name, code):
-    return (
-        f"{company_name}（証券コード: {code}、東京証券取引所上場）について、"
-        f"直近の業績・財務状況をふまえたファンダメンタル分析をお願いします。\n"
-        f"・強み、割安感、注目ポイントを3行程度で\n"
-        f"・年初来安値を更新し、出来高が増えている背景として考えられる要因も教えてください"
-    )
-
-
 def valuation_parts(v):
     parts = []
     if not v:
@@ -472,23 +423,50 @@ def valuation_parts(v):
     return parts
 
 
-def get_valuation_info(codes, api_key, ref_date_str):
-    """code → {PER, PBR, ROE...}。J-Quantsキーがあればまとめて1回で取得、無ければyfinanceでPERのみ"""
-    if api_key:
-        try:
-            return fetch_valuation_map(api_key, ref_date_str)["map"]
-        except JQuantsError as e:
-            st.warning(f"J-QuantsからPER等を取得できませんでした: {e}")
+def build_update_note(val_date, earnings=None, price_date=None):
+    """PER・PBR等の更新日（基準日）と、その元になった直近決算の発表日をまとめた1行"""
+    parts = []
+    if val_date:
+        parts.append(f"PER・PBR・ROEの基準日: {val_date}")
+    if earnings:
+        period = {"FY": "通期"}.get(earnings.get("period"), earnings.get("period") or "")
+        parts.append(f"直近決算: {earnings['date']}発表（{period}）".replace("（）", ""))
+    note = " ｜ ".join(parts)
+    if note and val_date and price_date and val_date != price_date:
+        note += f"　※株価の基準日（{price_date}）と異なります"
+    return note
+
+
+def get_valuation_info(api_key, ref_date_str):
+    """J-Quantsから全銘柄のPER/PBR/ROEをまとめて1回で取得。戻り値: {"map": {code: {...}}, "date": 基準日}"""
+    if not api_key:
+        return {"map": {}, "date": None}
+    try:
+        return fetch_valuation_map(api_key, ref_date_str)
+    except JQuantsError as e:
+        st.warning(f"J-QuantsからPER等を取得できませんでした: {e}")
+        return {"map": {}, "date": None}
+
+
+def get_earnings_info(codes, api_key):
+    """code → {date, period}（直近の決算発表）。件数が多い場合は上限までに絞る"""
     info = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {ex.submit(fetch_per_yfinance, c): c for c in codes}
+    targets = list(codes)[:EARNINGS_LOOKUP_MAX]
+    if not api_key or not targets:
+        return info
+    with concurrent.futures.ThreadPoolExecutor(max_workers=JQUANTS_WORKERS) as ex:
+        futs = {ex.submit(fetch_latest_earnings, c, api_key): c for c in targets}
         for f in concurrent.futures.as_completed(futs):
-            per = f.result()
-            info[futs[f]] = {"PER": float(per) if per else None}
+            try:
+                r = f.result()
+            except Exception:
+                r = None
+            if r:
+                info[futs[f]] = r
     return info
 
 
-def render_company_card(company_name, code, key_prefix, caption_parts=None):
+def render_company_card(company_name, code, key_prefix, caption_parts=None, update_note=None):
     tv_url = tradingview_symbol_url(code)
     with st.container(border=True):
         st.markdown(
@@ -498,20 +476,15 @@ def render_company_card(company_name, code, key_prefix, caption_parts=None):
         )
         if caption_parts:
             st.caption(" ｜ ".join(caption_parts))
+        if update_note:
+            st.caption(f"🗓️ {update_note}")
         st.caption(
             "👆 企業名をタップするとTradingView（日本語）のページを開きます"
             "（アプリがあれば自動的にアプリが開きます）。開いたら「財務」タブで財務情報を確認できます。"
         )
-        gc1, gc2 = st.columns([1, 2])
-        with gc1:
-            st.link_button("🤖 Geminiで調べる", GEMINI_URL, use_container_width=True,
-                           key=f"{key_prefix}_gemini_btn_{code}")
-        with gc2:
-            with st.expander(f"📋 Geminiに貼り付ける質問文をコピー（{company_name}）"):
-                st.code(build_fundamental_prompt(company_name, code), language="markdown")
 
 
-def run_screening(target_df, source, api_key, flags):
+def run_screening(target_df, api_key, flags):
     """スクリーニングを実行して (final_results, 対象銘柄数, 条件クリア数) を返す。失敗時はNone"""
     use_ytd, use_decline, use_ore = flags
     codes = target_df['コード'].astype(str).tolist()
@@ -524,32 +497,28 @@ def run_screening(target_df, source, api_key, flags):
     def cb(done, total):
         bar.progress(done / max(total, 1), text=f"株価データを取得中... ({done}/{total})")
 
-    if source == "J-Quants":
-        mem = get_mem_cache()
-        dates = business_dates(start, today)
-        missing = [d for d in dates if not is_bars_cached(d, today, mem)]
-        if missing:
-            est = len(missing) * JQUANTS_MIN_INTERVAL / 60
-            st.info(
-                f"未取得の {len(missing)} 日分をJ-Quantsから取得します（約{max(est, 0.1):.1f}分）。"
-                "取得済みの日はキャッシュされるので、次回以降は新しい日の分だけになります。"
-            )
-        try:
-            hist, failed = load_bars_jquants(dates, today, api_key, mem, cb)
-        except JQuantsError as e:
-            bar.empty()
-            st.error(f"J-Quantsからの取得に失敗しました: {e}")
-            return None
-        if failed:
-            bar.empty()
-            st.error(
-                f"{len(failed)}日分の取得に失敗しました（通信エラー/レート制限）。"
-                "もう一度実行すると、取得済みの分は再利用して続きから取得します。"
-            )
-            return None
-    else:
-        st.caption("yfinanceは銘柄ごとの取得のため時間がかかります（J-Quants推奨）。")
-        hist = build_history_yfinance(codes, start, today, cb)
+    mem = get_mem_cache()
+    dates = business_dates(start, today)
+    missing = [d for d in dates if not is_bars_cached(d, today, mem)]
+    if missing:
+        est = len(missing) * JQUANTS_MIN_INTERVAL / 60
+        st.info(
+            f"未取得の {len(missing)} 日分をJ-Quantsから取得します（約{max(est, 0.1):.1f}分）。"
+            "取得済みの日はキャッシュされるので、次回以降は新しい日の分だけになります。"
+        )
+    try:
+        hist, failed = load_bars_jquants(dates, today, api_key, mem, cb)
+    except JQuantsError as e:
+        bar.empty()
+        st.error(f"J-Quantsからの取得に失敗しました: {e}")
+        return None
+    if failed:
+        bar.empty()
+        st.error(
+            f"{len(failed)}日分の取得に失敗しました（通信エラー/レート制限）。"
+            "もう一度実行すると、取得済みの分は再利用して続きから取得します。"
+        )
+        return None
     bar.empty()
 
     if hist.empty:
@@ -564,7 +533,10 @@ def run_screening(target_df, source, api_key, flags):
     st.caption(f"📅 判定基準日: {latest_str}（最新の取引日）")
 
     hit_codes = res["Code"].astype(str).tolist() if not res.empty else []
-    val_info = get_valuation_info(hit_codes, api_key, latest_str) if hit_codes else {}
+    val_result = get_valuation_info(api_key, latest_str) if hit_codes else {"map": {}, "date": None}
+    val_info = val_result["map"]
+    val_date = val_result["date"]
+    earnings_info = get_earnings_info(hit_codes, api_key) if hit_codes else {}
 
     final_results = []
     for _, r in res.iterrows():
@@ -581,6 +553,7 @@ def run_screening(target_df, source, api_key, flags):
             "下落率 (%)": round(float(r["decline_pct"]), 1) if pd.notna(r["decline_pct"]) else "-",
             "現在値 (円)": round(float(r["latest_close"]), 1),
             "valuation": val_info.get(code, {}),
+            "update_note": build_update_note(val_date, earnings_info.get(code), latest_str),
         })
     final_results.sort(key=lambda x: (x["業種"], x["コード"]))
     return final_results, len(codes), len(final_results)
@@ -595,24 +568,15 @@ if not df_jpx.empty:
     sector_options = ["すべて"] + sorted(df_jpx['33業種区分'].unique().tolist())
 
 # --- サイドバー ---
-st.sidebar.header("⚙️ データソース設定")
-st.session_state.data_source = st.sidebar.radio(
-    "株価データの取得元",
-    ["J-Quants", "yfinance"],
-    index=0 if st.session_state.data_source == "J-Quants" else 1,
-    help="J-Quants（東証公式・Lightプラン想定）は全銘柄を日付ごとにまとめて取得するため高速です。",
-)
 jquants_api_key = JQUANTS_API_KEY_SECRET
-if JQUANTS_API_KEY_SECRET:
-    st.sidebar.success("secretsのJ-Quants APIキーを使用します。")
-else:
+if not JQUANTS_API_KEY_SECRET:
+    st.sidebar.header("🔑 J-Quants APIキー")
     jquants_api_key = st.sidebar.text_input(
-        "J-Quants APIキー（株価・PER取得用）", type="password",
+        "APIキー", type="password",
         help="J-Quantsダッシュボードで発行したAPIキー。.streamlit/secrets.toml の JQUANTS_API_KEY に設定すると入力不要です。",
     )
-if st.session_state.data_source == "J-Quants" and not jquants_api_key:
-    st.sidebar.warning("APIキーが未入力のため、J-Quantsでの取得はできません。")
-st.sidebar.caption("※ Lightプラン（60リクエスト/分）想定。取得済みの日は .jq_cache に保存され再利用されます。")
+    if not jquants_api_key:
+        st.sidebar.warning("APIキーが未入力のため、株価を取得できません。")
 if st.sidebar.button("🗑️ 取得済みデータのキャッシュを削除"):
     get_mem_cache().clear()
     if CACHE_DIR.exists():
@@ -667,9 +631,8 @@ tab_screen, tab_list = st.tabs(["🔍 スクリーニング結果", "📋 全銘
 # ============================================================
 with tab_screen:
     if search_btn and not df_jpx.empty:
-        source = st.session_state.data_source
-        if source == "J-Quants" and not jquants_api_key:
-            st.error("J-Quantsを選択している場合はAPIキーが必要です。サイドバーから入力してください。")
+        if not jquants_api_key:
+            st.error("J-QuantsのAPIキーが設定されていません。サイドバーから入力してください。")
         elif not (st.session_state.use_ytd_low or st.session_state.use_decline or st.session_state.use_ore_teki):
             st.warning("⚠️ 「年初来安値更新」「下落率」「俺的株」のいずれか1つ以上にチェックを入れてください。")
         else:
@@ -683,7 +646,7 @@ with tab_screen:
                 st.warning("⚠️ 条件に合致する銘柄がありませんでした。")
             else:
                 out = run_screening(
-                    target_df, source, jquants_api_key,
+                    target_df, jquants_api_key,
                     (st.session_state.use_ytd_low, st.session_state.use_decline, st.session_state.use_ore_teki),
                 )
                 if out is not None:
@@ -740,7 +703,8 @@ with tab_screen:
                 if (used_decline or used_ore_teki) and res.get('下落率 (%)', "-") != "-":
                     caption_parts.append(f"直近3ヶ月高値からの下落率: {res['下落率 (%)']}%")
                 caption_parts += valuation_parts(res.get("valuation"))
-                render_company_card(res["会社名"], res["コード"], key_prefix="screen", caption_parts=caption_parts)
+                render_company_card(res["会社名"], res["コード"], key_prefix="screen",
+                                    caption_parts=caption_parts, update_note=res.get("update_note"))
 
             sectors = sorted({r["業種"] for r in display_results if r.get("業種")})
             if group_by_sector and sectors:
@@ -778,20 +742,16 @@ with tab_list:
                                    f"業種: {target_row.iloc[0]['33業種区分']}"],
                 )
                 with st.container(border=True):
-                    use_jq = st.session_state.data_source == "J-Quants"
-                    if use_jq and not jquants_api_key:
-                        st.info("J-Quantsを選択中の場合はサイドバーでAPIキーを入力すると株価情報を確認できます。")
+                    if not jquants_api_key:
+                        st.info("サイドバーでJ-Quants APIキーを入力すると株価情報を確認できます。")
                     else:
+                        hist = pd.DataFrame()
                         with st.spinner("株価情報を取得中..."):
                             try:
-                                from_s = date(today.year, 1, 1).strftime("%Y%m%d" if use_jq else "%Y-%m-%d")
-                                to_s = today.strftime("%Y%m%d" if use_jq else "%Y-%m-%d")
-                                if use_jq:
-                                    hist = fetch_jquants_history(code + "0", from_s, to_s, jquants_api_key)
-                                else:
-                                    hist = fetch_yfinance_history(code, from_s, (today + timedelta(days=1)).strftime("%Y-%m-%d"))
+                                hist = fetch_jquants_history(
+                                    code + "0", date(today.year, 1, 1).strftime("%Y%m%d"),
+                                    today.strftime("%Y%m%d"), jquants_api_key)
                             except JQuantsError as e:
-                                hist = pd.DataFrame()
                                 st.error(f"取得に失敗しました: {e}")
                         if hist is not None and not hist.empty:
                             ytd_low = hist['Low'].min()
@@ -802,11 +762,17 @@ with tab_list:
                                 f"**年初来安値更新:** {'✅ 更新中' if is_ytd_low else '－'}")
                             if pd.notna(avg_vol):
                                 st.markdown(f"📊 **直近{LOOKBACK_DAYS}日間の平均出来高:** {int(round(avg_vol)):,}株")
-                            vinfo = get_valuation_info([code], jquants_api_key, today.isoformat())
-                            vp = valuation_parts(vinfo.get(code))
+                            vres = get_valuation_info(jquants_api_key, today.isoformat())
+                            vp = valuation_parts(vres["map"].get(code))
                             if vp:
                                 st.markdown("💰 " + " ｜ ".join(vp))
-                        elif not (use_jq and not jquants_api_key):
+                                try:
+                                    earn = fetch_latest_earnings(code, jquants_api_key)
+                                except JQuantsError:
+                                    earn = None
+                                st.caption("🗓️ " + build_update_note(
+                                    vres["date"], earn, hist.index.max().date().isoformat()))
+                        elif hist is not None and hist.empty:
                             st.markdown("📊 データを取得できませんでした。")
             else:
                 st.error("指定されたコードが見つかりませんでした。")
@@ -832,7 +798,10 @@ with tab_list:
             vmap = {}
             if show_val and not display_df.empty:
                 with st.spinner("バリュエーション指標を取得中..."):
-                    vmap = get_valuation_info(display_df['コード'].astype(str).tolist(), jquants_api_key, today.isoformat())
+                    vres = get_valuation_info(jquants_api_key, today.isoformat())
+                vmap = vres["map"]
+                if vres["date"]:
+                    st.caption(f"🗓️ PER・PBR・ROEの基準日: {vres['date']}")
 
             for _, row in display_df.iterrows():
                 code_str = str(row['コード'])
